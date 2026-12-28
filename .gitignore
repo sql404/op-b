@@ -1,0 +1,11 @@
+/.DS_Store
+/.codex-remote-attachments/
+/.config
+/.work/
+/.private/
+/artifacts/
+/codex-thread-data/
+/logs/
+/outputs/
+__pycache__/
+*.log

@@ -1,0 +1,161 @@
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 7bc4b58..c291cf6 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -12,8 +12,10 @@ STOP=10
+ # fw4 sets built from china_ip4/ip6.txt) without restarting sing-box. It is
+ # called by update_crond.sh after a resource update, because a list update on
+ # disk has no effect until the firewall/dnsmasq side is regenerated.
+-EXTRA_COMMANDS="refresh_lists"
+-EXTRA_HELP="	refresh_lists	Re-apply the updated resource lists (dnsmasq + fw4)"
++EXTRA_COMMANDS="refresh_lists wan6_trigger wan6_status"
++EXTRA_HELP="	refresh_lists	Re-apply the updated resource lists (dnsmasq + fw4)
++	wan6_trigger	Debounced wan6 recovery reload
++	wan6_status	Return success when wan6 is not required or IPv6 WAN is ready"
+ 
+ CONF="homeproxy"
+ PROG="/usr/bin/sing-box"
+@@ -21,6 +23,9 @@ PROG="/usr/bin/sing-box"
+ HP_DIR="/etc/homeproxy"
+ RUN_DIR="/var/run/homeproxy"
+ LOG_PATH="$RUN_DIR/homeproxy.log"
++WAN6_BOOT_TIMEOUT="${WAN6_BOOT_TIMEOUT:-120}"
++WAN6_STABLE_SECONDS="${WAN6_STABLE_SECONDS:-5}"
++WAN6_DEBOUNCE_SECONDS="${WAN6_DEBOUNCE_SECONDS:-10}"
+ 
+ # fw4 chain/set inventory; single source of truth shared with firewall_post.ut
+ [ -f "$HP_DIR/scripts/fw4_names.sh" ] && . "$HP_DIR/scripts/fw4_names.sh"
+@@ -34,6 +39,93 @@ log() {
+ 	echo -e "$(date "+%Y-%m-%d %H:%M:%S") [DAEMON] $*" >> "$LOG_PATH"
+ }
+ 
++wan6_configured() {
++	uci -q get network.wan6 >/dev/null 2>&1 || return 1
++	[ "$(uci -q get network.wan6.disabled 2>/dev/null || true)" != "1" ] || return 1
++	[ "$(uci -q get network.wan6.proto 2>/dev/null || true)" != "none" ] || return 1
++	return 0
++}
++
++wan6_wait_enabled() {
++	local boot_wait_wan6
++	wan6_configured || return 1
++	config_get_bool boot_wait_wan6 "config" "boot_wait_wan6" "1"
++	[ "$boot_wait_wan6" = "1" ] || return 1
++	return 0
++}
++
++wan6_link_ready() {
++	local dev
++	ifstatus wan6 2>/dev/null | jq -e '.up == true' >/dev/null 2>&1 || return 1
++	dev="$(ifstatus wan6 2>/dev/null | jq -r '.l3_device // empty' 2>/dev/null | head -n 1)"
++	[ -n "$dev" ] || return 1
++	ip -6 -o addr show dev "$dev" scope global 2>/dev/null \
++		| grep -Ev 'tentative|deprecated' \
++		| grep -Eq 'inet6 [23][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:' || return 1
++	ip -6 route show default dev "$dev" 2>/dev/null | grep -q . || return 1
++	return 0
++}
++
++wan6_status() {
++	config_load "$CONF"
++	if ! wan6_configured; then
++		return 0
++	fi
++	wan6_link_ready
++}
++
++wait_for_wan6() {
++	wan6_wait_enabled || return 0
++	local waited=0 stable=0
++	mkdir -p "$RUN_DIR"
++	log "Waiting for stable IPv6 WAN (wan6 global address + default route)..."
++	while [ "$waited" -lt "$WAN6_BOOT_TIMEOUT" ]; do
++		if wan6_link_ready; then
++			stable=$((stable + 1))
++			if [ "$stable" -ge "$WAN6_STABLE_SECONDS" ]; then
++				date +%s > "$RUN_DIR/wan6-ready-handled"
++				log "IPv6 WAN is stable (${WAN6_STABLE_SECONDS}s); starting sing-box."
++				return 0
++			fi
++		else
++			stable=0
++		fi
++		sleep 1
++		waited=$((waited + 1))
++	done
++	log "WARNING: IPv6 WAN not stable after ${WAN6_BOOT_TIMEOUT}s; continuing startup and relying on wan6 trigger/health recovery."
++	return 1
++}
++
++wan6_trigger() {
++	local token start handled stamp now waited=0
++	mkdir -p "$RUN_DIR"
++	token="$$-$(date +%s)"
++	start="$(date +%s)"
++	echo "$token" > "$RUN_DIR/wan6-event.token"
++	while [ "$waited" -lt 60 ]; do
++		sleep 1
++		waited=$((waited + 1))
++		stamp="$(cat "$RUN_DIR/wan6-event.token" 2>/dev/null || true)"
++		[ "$stamp" = "$token" ] || return 0
++		now="$(date +%s)"
++		[ $((now - start)) -ge "$WAN6_DEBOUNCE_SECONDS" ] && break
++	done
++	[ "$(cat "$RUN_DIR/wan6-event.token" 2>/dev/null || true)" = "$token" ] || return 0
++	handled="$(cat "$RUN_DIR/wan6-ready-handled" 2>/dev/null || echo 0)"
++	case "$handled" in ''|*[!0-9]*) handled=0 ;; esac
++	if [ "$handled" -ge "$start" ]; then
++		log "wan6 up already handled by startup wait; skipping reload."
++		return 0
++	fi
++	wan6_link_ready || {
++		log "wan6 up event did not settle with a global IPv6 address/default route; skipping reload."
++		return 0
++	}
++	log "wan6 is stable after debounce; triggering controlled reload."
++	/etc/init.d/$CONF reload
++}
++
+ # Locate the directory dnsmasq reads the homeproxy snippets from. The UCI
+ # section name of the dnsmasq config is part of /tmp/etc/dnsmasq.conf.<name>,
+ # but `uci get` cannot return a section name (there is no `__name__`), so it is
+@@ -143,9 +235,10 @@ start_service() {
+ 		return 1
+ 	fi
+ 
+-	local routing_mode proxy_mode
++	local routing_mode proxy_mode ipv6_support
+ 	config_get routing_mode "config" "routing_mode" "bypass_mainland_china"
+ 	config_get proxy_mode "config" "proxy_mode" "redirect_tproxy"
++	config_get_bool ipv6_support "config" "ipv6_support" "0"
+ 
+ 	local outbound_node
+ 	if [ "$routing_mode" != "custom" ]; then
+@@ -180,6 +273,8 @@ start_service() {
+ 			sleep 1
+ 		done
+ 
++		wait_for_wan6
++
+ 		# Judge by the generator's exit code, not by the file: the generator
+ 		# keeps the previous sing-box-c.json when it fails, so an existing file
+ 		# only proves that some older config is valid - the service would then
+@@ -387,6 +482,12 @@ start_service() {
+ 
+ 	apply_firewall "$outbound_node"
+ 
++	if [ "$outbound_node" != "nil" ] && [ -x /etc/init.d/hp-healthcheck ] \
++		&& ! pgrep -f "$HP_DIR/scripts/hp-healthcheck.sh" >/dev/null 2>&1; then
++		/etc/init.d/hp-healthcheck start >"/dev/null" 2>&1 \
++			|| log "Warning: failed to start HomeProxy health checker."
++	fi
++
+ 	log "sing-box $(sing-box version -n 2>/dev/null || echo "unknown") started."
+ }
+ 
+@@ -519,4 +620,5 @@ refresh_lists() {
+ service_triggers() {
+ 	procd_add_reload_trigger "$CONF"
+ 	procd_add_interface_trigger "interface.*.up" wan /etc/init.d/$CONF reload
++	procd_add_interface_trigger "interface.*.up" wan6 "/etc/init.d/$CONF wan6_trigger"
+ }

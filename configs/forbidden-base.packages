@@ -1,0 +1,48 @@
+# Explicitly excluded packages. Installed extra plugins are no longer listed
+# here; only packages that must never leak into this firmware are forbidden.
+# legacy QModem LuCI UI must not coexist with luci-app-qmodem-next
+luci-app-qmodem
+luci-app-qmodem-sms
+luci-app-qmodem-mwan
+luci-app-qmodem-ttl
+luci-app-qmodem-ttlfw4
+luci-app-qmodem-hc
+luci-app-qmodem-monitor
+# MT5700M management is optional and must stay uninstalled by default
+luci-app-mt5700m
+luci-app-mt5700m-traffic
+mt5700m-transport
+# H5000M proprietary/auxiliary plugins not part of this build
+luci-app-h5000m-ui-compat
+luci-app-wifihistory
+luci-app-syscontrol
+luci-mod-dashboard
+# ttyd must be disabled and uninstalled
+ttyd
+luci-app-ttyd
+luci-i18n-ttyd-zh-cn
+# Keep the compact official dnsmasq and avoid conflicting proxy stacks
+dnsmasq-full
+kmod-nft-socket
+luci-app-passwall
+luci-app-passwall2
+luci-app-mosdns
+luci-app-hijpass
+hijpass
+dae
+daed
+daede
+luci-app-daed
+luci-app-daede
+xray
+xray-core
+xray-plugin
+hysteria
+hysteria2
+tuic-client
+naiveproxy
+tailscale
+luci-app-tailscale
+luci-app-tailscale-community
+at-webserver
+easytier-noweb

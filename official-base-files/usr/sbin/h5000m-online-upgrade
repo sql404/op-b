@@ -1,0 +1,251 @@
+#!/bin/sh
+# H5000M online firmware updater.
+# Downloads the newest GitHub Release sysupgrade image, verifies SHA256 and
+# sysupgrade metadata, then delegates the actual flash to /sbin/sysupgrade.
+set -u
+
+UPDATE_REPO_FILE="${H5000M_UPDATE_REPO_FILE:-/etc/h5000m-update-repo}"
+if [ -n "${H5000M_UPDATE_REPO:-}" ]; then
+	REPO="${H5000M_UPDATE_REPO}"
+elif [ -r "${UPDATE_REPO_FILE}" ]; then
+	REPO="$(tr -d '\r\n ' < "${UPDATE_REPO_FILE}")"
+else
+	REPO=""
+fi
+if ! printf '%s' "${REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+	REPO=""
+fi
+TOKEN_FILE="${H5000M_UPDATE_TOKEN_FILE:-/etc/h5000m-updater.token}"
+STATE_DIR="${H5000M_UPDATE_STATE_DIR:-/tmp/h5000m-upgrade}"
+STATUS_FILE="${STATE_DIR}/status.json"
+RELEASE_JSON="${STATE_DIR}/release.json"
+FIRMWARE_FILE="${STATE_DIR}/firmware.bin"
+LOG_FILE="${STATE_DIR}/install.log"
+if [ -n "${REPO}" ]; then
+	API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+else
+	API_URL=""
+fi
+
+mkdir -p "${STATE_DIR}" 2>/dev/null || true
+
+current_release() {
+	if [ -s /etc/h5000m-release-id ]; then
+		tr -d '\r\n' < /etc/h5000m-release-id
+	elif [ -r /etc/openwrt_release ]; then
+		sed -n "s/^DISTRIB_RELEASE='\([^']*\)'.*/openwrt-\1/p" /etc/openwrt_release | head -n 1
+	fi
+}
+
+read_token() {
+	[ -s "${TOKEN_FILE}" ] || return 1
+	token="$(tr -d '\r\n ' < "${TOKEN_FILE}")"
+	[ -n "${token}" ] || return 1
+	printf '%s' "${token}"
+}
+
+token_configured() {
+	if read_token >/dev/null 2>&1; then
+		printf 'true'
+	else
+		printf 'false'
+	fi
+}
+
+json_error() {
+	jq -nc --arg message "$1" --argjson token_configured "$(token_configured)" \
+		'{ok:false,message:$message,token_configured:$token_configured}'
+}
+
+write_status() {
+	jq -nc --arg stage "$1" --arg message "$2" --arg tag "${3:-}" \
+		--arg current "$(current_release)" \
+		'{stage:$stage,message:$message,tag:$tag,current:$current}' \
+		> "${STATUS_FILE}.tmp" 2>/dev/null && mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
+}
+
+curl_json() {
+	if token="$(read_token)"; then
+		curl -fsSL --connect-timeout 15 --max-time 60 \
+			-H "Authorization: Bearer ${token}" \
+			-H "Accept: application/vnd.github+json" \
+			-H "User-Agent: H5000M-Updater" "$@"
+	else
+		curl -fsSL --connect-timeout 15 --max-time 60 \
+			-H "Accept: application/vnd.github+json" \
+			-H "User-Agent: H5000M-Updater" "$@"
+	fi
+}
+
+curl_asset() {
+	if token="$(read_token)"; then
+		curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 1800 \
+			-H "Authorization: Bearer ${token}" \
+			-H "Accept: application/octet-stream" \
+			-H "User-Agent: H5000M-Updater" "$@"
+	else
+		curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 1800 \
+			-H "Accept: application/octet-stream" \
+			-H "User-Agent: H5000M-Updater" "$@"
+	fi
+}
+
+fetch_release() {
+	[ -n "${API_URL}" ] || return 1
+	curl_json "${API_URL}" -o "${RELEASE_JSON}" 2>"${STATE_DIR}/curl.err" || return 1
+	jq -e '.tag_name and (.assets | type == "array")' "${RELEASE_JSON}" >/dev/null 2>&1
+}
+
+release_info() {
+	jq -c --arg current "$(current_release)" \
+		--argjson token_configured "$(token_configured)" '
+		. as $rel
+		| ([.assets[] | select(.name | test("^openwrt-.*-hiveton_h5000m-squashfs-sysupgrade\\.bin$"))] | .[0]) as $asset
+		| if $asset == null then
+			{ok:false, message:"最新 Release 中没有 H5000M sysupgrade 固件", token_configured:$token_configured}
+		  else
+			{ok:true, tag:$rel.tag_name, published_at:($rel.published_at // ""),
+			 current:$current, update_available:($rel.tag_name != $current),
+			 asset:$asset.name, size:($asset.size // 0),
+			 digest:($asset.digest // ""), token_configured:$token_configured}
+		  end
+	' "${RELEASE_JSON}"
+}
+
+cmd_status() {
+	if [ -s "${STATUS_FILE}" ] && jq -e '.stage' "${STATUS_FILE}" >/dev/null 2>&1; then
+		jq -c --arg current "$(current_release)" --argjson token_configured "$(token_configured)" \
+			'. + {current:$current,token_configured:$token_configured}' "${STATUS_FILE}"
+	else
+		jq -nc --arg current "$(current_release)" --argjson token_configured "$(token_configured)" \
+			'{stage:"idle",message:"就绪",tag:"",current:$current,token_configured:$token_configured}'
+	fi
+}
+
+cmd_check() {
+	if [ -z "${API_URL}" ]; then
+		json_error "固件未配置私有更新仓库（/etc/h5000m-update-repo 缺失或无效），请重新构建并刷入正式固件。"
+		return 1
+	fi
+	if ! fetch_release; then
+		json_error "无法访问 GitHub Releases。请检查网络/DNS；私有仓库请先保存只读 GitHub Token。"
+		return 1
+	fi
+	release_info
+}
+
+cmd_set_token() {
+	if [ "$#" -lt 1 ] || [ -z "$1" ]; then
+		json_error "Token 不能为空"
+		return 1
+	fi
+	(
+		umask 077
+		printf '%s\n' "$1" > "${TOKEN_FILE}"
+	) || {
+		json_error "无法保存 Token"
+		return 1
+	}
+	chmod 0600 "${TOKEN_FILE}" 2>/dev/null || true
+	jq -nc '{ok:true,message:"Token 已保存（仅 root 可读）",token_configured:true}'
+}
+
+cmd_clear_token() {
+	rm -f "${TOKEN_FILE}" || {
+		json_error "无法清除 Token"
+		return 1
+	}
+	jq -nc '{ok:true,message:"Token 已清除",token_configured:false}'
+}
+
+do_install() {
+	write_status "checking" "正在检查最新 Release..."
+	if [ -z "${API_URL}" ]; then
+		write_status "failed" "固件未配置私有更新仓库（/etc/h5000m-update-repo 缺失或无效），已中止升级"
+		return 1
+	fi
+	if ! fetch_release; then
+		write_status "failed" "无法获取 Release 信息：请检查网络/DNS，或为私有仓库保存只读 Token"
+		return 1
+	fi
+	info="$(release_info)"
+	if [ "$(printf '%s' "${info}" | jq -r '.ok')" != "true" ]; then
+		write_status "failed" "$(printf '%s' "${info}" | jq -r '.message')"
+		return 1
+	fi
+	tag="$(printf '%s' "${info}" | jq -r '.tag')"
+	current="$(printf '%s' "${info}" | jq -r '.current')"
+	asset="$(printf '%s' "${info}" | jq -r '.asset')"
+	digest="$(printf '%s' "${info}" | jq -r '.digest')"
+	if [ "${tag}" = "${current}" ]; then
+		write_status "up_to_date" "当前已是最新版本：${tag}" "${tag}"
+		return 0
+	fi
+	asset_json="$(jq -c '[.assets[] | select(.name == $name)][0]' --arg name "${asset}" "${RELEASE_JSON}")"
+	asset_url="$(printf '%s' "${asset_json}" | jq -r '.url')"
+	asset_size="$(printf '%s' "${asset_json}" | jq -r '.size // 0')"
+	write_status "downloading" "正在下载 ${asset}（$((asset_size / 1024 / 1024)) MB）..." "${tag}"
+	rm -f "${FIRMWARE_FILE}"
+	if ! curl_asset "${asset_url}" -o "${FIRMWARE_FILE}" 2>>"${STATE_DIR}/curl.err"; then
+		write_status "failed" "固件下载失败，请检查网络和 Token 权限" "${tag}"
+		return 1
+	fi
+	write_status "verifying" "下载完成，正在校验 SHA256 和镜像格式..." "${tag}"
+	expected="${digest#sha256:}"
+	if [ -z "${expected}" ] || [ "${expected}" = "${digest}" ]; then
+		sums_url="$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .url' "${RELEASE_JSON}" | head -n 1)"
+		if [ -n "${sums_url}" ] && curl_asset "${sums_url}" -o "${STATE_DIR}/SHA256SUMS" 2>>"${STATE_DIR}/curl.err"; then
+			expected="$(awk -v name="${asset}" '$2 == name || $2 == "*" name { print $1; exit }' "${STATE_DIR}/SHA256SUMS")"
+		fi
+	fi
+	actual="$(sha256sum "${FIRMWARE_FILE}" | awk '{print $1}')"
+	if [ -z "${expected}" ] || [ "${actual}" != "${expected}" ]; then
+		rm -f "${FIRMWARE_FILE}"
+		write_status "failed" "SHA256 校验失败，已中止升级" "${tag}"
+		return 1
+	fi
+	if ! /sbin/sysupgrade -T "${FIRMWARE_FILE}" >"${STATE_DIR}/validate.log" 2>&1; then
+		rm -f "${FIRMWARE_FILE}"
+		write_status "failed" "sysupgrade 镜像校验失败，详情见 /tmp/h5000m-upgrade/validate.log" "${tag}"
+		return 1
+	fi
+	write_status "flashing" "校验通过，正在写入固件并重启，请勿断电..." "${tag}"
+	sync
+	if /sbin/sysupgrade -v "${FIRMWARE_FILE}" >>"${LOG_FILE}" 2>&1; then
+		write_status "rebooting" "固件已提交，设备正在重启..." "${tag}"
+	else
+		write_status "failed" "sysupgrade 执行失败，详情见 /tmp/h5000m-upgrade/install.log" "${tag}"
+		return 1
+	fi
+}
+
+cmd_start() {
+	if [ -s "${STATE_DIR}/pid" ] && kill -0 "$(cat "${STATE_DIR}/pid")" 2>/dev/null; then
+		cmd_status
+		return 0
+	fi
+	rm -f "${STATUS_FILE}" "${STATE_DIR}/validate.log" "${LOG_FILE}" "${STATE_DIR}/curl.err"
+	(
+		trap '' HUP
+		do_install
+	) >"${STATE_DIR}/run.log" 2>&1 </dev/null &
+	printf '%s\n' "$!" > "${STATE_DIR}/pid"
+	sleep 1
+	cmd_status
+}
+
+case "${1:-status}" in
+	status) cmd_status ;;
+	check) cmd_check ;;
+	start) cmd_start ;;
+	set-token)
+		shift
+		cmd_set_token "$@"
+		;;
+	clear-token) cmd_clear_token ;;
+	_install) do_install ;;
+	*)
+		echo "Usage: h5000m-online-upgrade {status|check|start|set-token TOKEN|clear-token}" >&2
+		exit 2
+		;;
+esac

@@ -1,0 +1,406 @@
+name: Source build
+run-name: Source build - ${{ github.ref_name }} - ${{ github.sha }}
+
+# This workflow runs in the public source mirror.
+# - Pull requests only run read-only static checks.
+# - Builds run only for pushes to main or explicit maintainer dispatch.
+# - Required private configuration comes from repository Variables and Secrets:
+#     H5000M_ARTIFACT_REPO  (variable) private GitHub release repository
+#     H5000M_UPDATE_REPO    (variable) private GitHub release repository baked into firmware
+#     H5000M_ARTIFACT_TOKEN (secret)   fine-grained PAT with contents:write on the private repo
+# - The firmware is uploaded directly to the private repository's Releases.
+# - No firmware artifact is uploaded to, or released from, this public repository.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      update_upstreams:
+        description: 'Check latest upstream stable releases and update pins before building'
+        required: false
+        default: false
+        type: boolean
+      use_cache:
+        description: 'Use OpenWrt source and build cache'
+        required: false
+        default: true
+        type: boolean
+      enable_argon:
+        description: 'Include Argon theme and configuration'
+        required: false
+        default: true
+        type: boolean
+      enable_homeproxy:
+        description: 'Include HomeProxy and sing-box'
+        required: false
+        default: true
+        type: boolean
+      enable_easytier:
+        description: 'Include EasyTier'
+        required: false
+        default: true
+        type: boolean
+      enable_qmodem:
+        description: 'Include QModem Next and modem tools'
+        required: false
+        default: true
+        type: boolean
+      enable_fancontrol:
+        description: 'Include fan control support'
+        required: false
+        default: true
+        type: boolean
+      enable_netmode:
+        description: 'Include egress priority support'
+        required: false
+        default: true
+        type: boolean
+      enable_cpufreq:
+        description: 'Include cpufreq and luci-app-cpufreq'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update:
+    name: Update pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.result.outputs.sha }}
+      changed: ${{ steps.commit.outputs.changed || 'false' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Update upstream pins
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.update_upstreams)) }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-pins.py
+
+      - name: Commit updated pins
+        id: commit
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.update_upstreams)) }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add configs/official-base.env configs/custom-packages.env custom-feeds/sing-box/Makefile
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            echo "Upstream pins are already up to date."
+          else
+            git commit -m "chore: auto-update pinned upstream versions"
+            git push origin HEAD:main
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+            echo "Upstream pins updated to $(git rev-parse --short HEAD)."
+          fi
+
+      - name: Resolve source revision
+        id: result
+        run: |
+          if [ "${{ steps.commit.outputs.changed }}" = "true" ]; then
+            echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          else
+            echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Sync updated pins to private source
+        if: ${{ steps.commit.outputs.changed == 'true' }}
+        continue-on-error: true
+        env:
+          PRIVATE_TOKEN: ${{ secrets.H5000M_ARTIFACT_TOKEN }}
+          PRIVATE_REPO: ${{ vars.H5000M_ARTIFACT_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PRIVATE_TOKEN:-}" ] || [ -z "${PRIVATE_REPO:-}" ]; then
+            echo "Private source sync configuration is missing; skipping."
+            exit 0
+          fi
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          auth="$(printf 'x-access-token:%s' "${PRIVATE_TOKEN}" | base64 -w0)"
+          git -c "http.extraHeader=authorization: basic ${auth}" clone --quiet --depth 1 --branch main "https://github.com/${PRIVATE_REPO}.git" "${tmp_dir}/repo"
+          cp configs/official-base.env configs/custom-packages.env "${tmp_dir}/repo/configs/"
+          cp custom-feeds/sing-box/Makefile "${tmp_dir}/repo/custom-feeds/sing-box/Makefile"
+          cd "${tmp_dir}/repo"
+          if git diff --quiet; then
+            echo "Private source pins already match."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add configs/official-base.env configs/custom-packages.env custom-feeds/sing-box/Makefile
+          git commit -m "chore: auto-update pinned upstream versions"
+          git -c "http.extraHeader=authorization: basic ${auth}" push --quiet origin HEAD:main
+          echo "Updated private source pins."
+
+  check:
+    name: Static checks
+    needs: [update]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.update.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install check tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck python3-yaml
+          mkdir -p "$HOME/.local/bin"
+          curl --fail --location --retry 5 --retry-delay 5 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            -o "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.local/bin" actionlint
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Validate source snapshot
+        run: |
+          set -o pipefail
+          (
+            ./scripts/check-main-package.sh
+            ./scripts/check-product-safety.sh
+            bash ./scripts/test-base-policy.sh
+            bash ./scripts/run-static-checks.sh
+          ) 2>&1 | tee "$HOME/ci-check.log"
+
+      - name: Emit failure summary
+        if: failure()
+        run: python3 scripts/emit-ci-failure.py "$HOME/ci-check.log"
+
+  build:
+    name: Build
+    needs: [update, check]
+    if: ${{ !cancelled() && needs.update.result == 'success' && needs.check.result == 'success' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.update.outputs.changed == 'true')) }}
+    runs-on: ${{ vars.BUILD_RUNNER || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+    env:
+      H5000M_ARTIFACT_REPO: ${{ vars.H5000M_ARTIFACT_REPO }}
+      H5000M_UPDATE_REPO: ${{ vars.H5000M_UPDATE_REPO }}
+      ENABLE_ARGON: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_argon) || vars.BUILD_ENABLE_ARGON || 'true' }}
+      ENABLE_HOMEPROXY: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_homeproxy) || vars.BUILD_ENABLE_HOMEPROXY || 'true' }}
+      ENABLE_EASYTIER: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_easytier) || vars.BUILD_ENABLE_EASYTIER || 'true' }}
+      ENABLE_QMODEM: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_qmodem) || vars.BUILD_ENABLE_QMODEM || 'true' }}
+      ENABLE_FANCONTROL: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_fancontrol) || vars.BUILD_ENABLE_FANCONTROL || 'true' }}
+      ENABLE_NETMODE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_netmode) || vars.BUILD_ENABLE_NETMODE || 'true' }}
+      ENABLE_CPUFREQ: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_cpufreq) || vars.BUILD_ENABLE_CPUFREQ || 'true' }}
+      BUILD_JOBS: ${{ vars.BUILD_JOBS || '' }}
+      CCACHE_MAXSIZE: ${{ vars.BUILD_CCACHE_MAXSIZE || '2G' }}
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.update.outputs.sha }}
+          persist-credentials: false
+
+      - name: Validate private build configuration
+        env:
+          GH_TOKEN: ${{ secrets.H5000M_ARTIFACT_TOKEN }}
+          H5000M_ARTIFACT_TOKEN: ${{ secrets.H5000M_ARTIFACT_TOKEN }}
+          ARTIFACT_BRANCH: ${{ vars.H5000M_ARTIFACT_BRANCH || 'main' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${H5000M_ARTIFACT_REPO:-}" ]; then
+            echo "::error::Missing repository variable H5000M_ARTIFACT_REPO (private release repository <owner>/<repo>)."
+            missing=1
+          fi
+          if [ -z "${H5000M_UPDATE_REPO:-}" ]; then
+            echo "::error::Missing repository variable H5000M_UPDATE_REPO (private update repository <owner>/<repo>)."
+            missing=1
+          fi
+          if [ -z "${H5000M_ARTIFACT_TOKEN:-}" ]; then
+            echo "::error::Missing repository secret H5000M_ARTIFACT_TOKEN (fine-grained PAT with contents:write on the private release repository)."
+            missing=1
+          fi
+          if [ "${missing}" -ne 0 ]; then
+            echo "Public source clone is intentionally not buildable without your own private build configuration." >&2
+            exit 1
+          fi
+          for repo_name in H5000M_ARTIFACT_REPO H5000M_UPDATE_REPO; do
+            repo_value="${!repo_name}"
+            if [[ ! "${repo_value}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "${repo_value}" == *..* ]]; then
+              echo "::error::${repo_name} must be a GitHub repository slug <owner>/<repo>"
+              exit 1
+            fi
+          done
+          if [ "${H5000M_ARTIFACT_REPO}" = "${GITHUB_REPOSITORY}" ]; then
+            echo "::error::H5000M_ARTIFACT_REPO must point to the private artifact repository, not this public source repository"
+            exit 1
+          fi
+          repo_meta="$(gh api "repos/${H5000M_ARTIFACT_REPO}" --jq '[.full_name, (.private|tostring), (.permissions.push|tostring)] | @tsv' 2>/dev/null)" || {
+            echo "::error::H5000M_ARTIFACT_TOKEN cannot access private repository ${H5000M_ARTIFACT_REPO}; check that the PAT is valid and has Contents: Read and write."
+            exit 1
+          }
+          IFS=$'\t' read -r repo_full_name repo_private repo_push <<< "${repo_meta}"
+          echo "Private artifact repository: ${repo_full_name} (private=${repo_private}, push=${repo_push})"
+          if [ "${repo_private}" != "true" ]; then
+            echo "::error::H5000M_ARTIFACT_REPO must point to a private repository (current private=${repo_private})."
+            exit 1
+          fi
+          if [ "${repo_push}" != "true" ]; then
+            echo "::error::H5000M_ARTIFACT_TOKEN lacks write access to private repository ${H5000M_ARTIFACT_REPO} (Contents: Read and write required)."
+            exit 1
+          fi
+          if ! gh api "repos/${H5000M_ARTIFACT_REPO}/branches/${ARTIFACT_BRANCH}" --jq '.name' >/dev/null 2>&1; then
+            echo "::error::Private repository ${H5000M_ARTIFACT_REPO} has no branch ${ARTIFACT_BRANCH} (configure H5000M_ARTIFACT_BRANCH if needed)."
+            exit 1
+          fi
+          echo "Required private build configuration and token permissions are valid."
+
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/.ghcup \
+            /opt/microsoft \
+            /usr/lib/jvm
+          sudo apt-get clean
+          df -h
+
+      - name: Restore OpenWrt build cache
+        if: ${{ success() && ((github.event_name == 'workflow_dispatch' && inputs.use_cache) || (github.event_name != 'workflow_dispatch' && vars.BUILD_USE_CACHE != 'false')) }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/cache/openwrt-source
+          key: h5000m-openwrt-source-${{ runner.os }}-${{ hashFiles('configs/official-base.env', 'configs/custom-packages.env', 'configs/official-base.packages', 'configs/forbidden-base.packages', 'configs/source-build.seed', 'scripts/build-source-firmware.sh', 'patches/openwrt/**', 'patches/openwrt-feeds/**', 'patches/homeproxy/**', 'patches/easytier/**', 'custom-feeds/**', 'official-base-files/**') }}
+          restore-keys: |
+            h5000m-openwrt-source-${{ runner.os }}-
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-venv \
+            rsync unzip zlib1g-dev file wget subversion libelf-dev liblzma-dev patch bc cpio time \
+            libgnutls28-dev device-tree-compiler zstd squashfs-tools xsltproc swig libdw-dev \
+            libpython3-dev openssl ccache
+
+      - name: Build and verify firmware
+        id: build
+        env:
+          OPENWRT_LOCAL_ARTIFACTS: ${{ github.workspace }}/artifacts
+        run: |
+          set -o pipefail
+          df -h
+          ./scripts/build-source-firmware.sh 2>&1 | tee "$HOME/ci-source-build.log"
+          df -h
+
+      - name: Write build summary
+        if: success()
+        run: |
+          info="$(find artifacts -maxdepth 2 -name BUILD-INFO.txt -print -quit)"
+          [ -n "${info}" ] || exit 0
+          {
+            echo "### Source build summary"
+            grep -E '^(openwrt_version|kernel=|release_id|online_upgrade|plugin_features|source_build_jobs|source_build_ccache|fancontrol_thermal_owner|fancontrol_cooling_maps_removed|default_theme|qmodem_next_included|fancontrol_included|netmode_included|homeproxy_included|easytier_included|sing_box_included|cpufreq_included)=' "${info}" | sed 's/^/- /'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Emit failure summary
+        if: failure()
+        run: python3 scripts/emit-ci-failure.py "$HOME/ci-source-build.log" "$HOME/cache/source-build.log" "$HOME/cache/source-build-config.log" "$HOME/cache/source-build-feeds.log"
+
+      - name: Verify release artifacts
+        if: ${{ success() }}
+        run: |
+          set -euo pipefail
+          art_dir="$(find artifacts -maxdepth 1 -type d -name 'H5000M-source-firmware-*' -print -quit)"
+          [ -n "${art_dir}" ] || { echo "Missing built firmware artifact directory" >&2; exit 1; }
+          cd "${art_dir}"
+          sha256sum -c SHA256SUMS
+          [ "$(find . -maxdepth 1 -type f -name 'openwrt-*-squashfs-sysupgrade.bin' | wc -l)" -eq 1 ]
+          grep -Fqx 'build_system=openwrt-source' BUILD-INFO.txt
+          fan_owner="$(sed -n 's/^fancontrol_thermal_owner=//p' BUILD-INFO.txt)"
+          fan_maps="$(sed -n 's/^fancontrol_cooling_maps_removed=//p' BUILD-INFO.txt)"
+          case "${fan_owner}:${fan_maps}" in
+            userspace:true|kernel:false) ;;
+            *) echo "Inconsistent fancontrol metadata: ${fan_owner}:${fan_maps}" >&2; exit 1 ;;
+          esac
+          grep -Fqx 'ttyd_included=false' BUILD-INFO.txt
+          grep -Fqx 'mt5700m_included=false' BUILD-INFO.txt
+          grep -Fqx 'source_build_autoremove=true' BUILD-INFO.txt
+          grep -Fqx 'online_upgrade=github-releases' BUILD-INFO.txt
+          echo "Private release artifact checksums and metadata verified."
+
+      - name: Upload to private release
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ secrets.H5000M_ARTIFACT_TOKEN }}
+          ARTIFACT_REPO: ${{ vars.H5000M_ARTIFACT_REPO }}
+          ARTIFACT_BRANCH: ${{ vars.H5000M_ARTIFACT_BRANCH || 'main' }}
+        run: |
+          set -euo pipefail
+          [ -n "${ARTIFACT_REPO}" ] || { echo "Missing H5000M_ARTIFACT_REPO" >&2; exit 1; }
+          art_dir="$(find artifacts -maxdepth 1 -type d -name 'H5000M-source-firmware-*' -print -quit)"
+          [ -n "${art_dir}" ] || { echo "Missing built firmware artifact directory" >&2; exit 1; }
+          cd "${art_dir}"
+          version="$(sed -n 's/^openwrt_version=//p' BUILD-INFO.txt)"
+          rev="$(sed -n 's/^openwrt_revision=//p' BUILD-INFO.txt)"
+          build_commit="$(git -C "${GITHUB_WORKSPACE}" rev-parse --short=7 HEAD)"
+          rel_name="openwrt-${version}-${rev}-${build_commit}"
+          files=(openwrt-*-squashfs-sysupgrade.bin SHA256SUMS BUILD-INFO.txt installed-package-manifest.txt profiles.json official-base.env official-base.packages custom-packages.env source-patches.sha256 RELEASE-NOTES.md)
+          for asset in "${files[@]}"; do
+            [ -s "${asset}" ] || { echo "Missing or empty release asset: ${asset}" >&2; exit 1; }
+          done
+          if gh release view "${rel_name}" --repo "${ARTIFACT_REPO}" >/dev/null 2>&1; then
+            echo "Private release already exists; preserving its published assets."
+          else
+            gh release create "${rel_name}" --repo "${ARTIFACT_REPO}" --target "${ARTIFACT_BRANCH}" \
+              --title "Source firmware ${rel_name}" \
+              --notes-file "RELEASE-NOTES.md" \
+              "${files[@]}"
+          fi
+          mapfile -t uploaded_assets < <(gh release view "${rel_name}" --repo "${ARTIFACT_REPO}" --json assets --jq '.assets[].name' | sort)
+          mapfile -t expected_assets < <(printf '%s\n' "${files[@]}" | sort)
+          if [ "${uploaded_assets[*]}" != "${expected_assets[*]}" ]; then
+            echo "Private release asset list does not match the expected files." >&2
+            printf 'Expected: %s\n' "${expected_assets[*]}" >&2
+            printf 'Uploaded: %s\n' "${uploaded_assets[*]}" >&2
+            exit 1
+          fi
+          echo "Private release verified: ${rel_name} (${ARTIFACT_REPO})"
+
+      - name: Remove final images from public cache
+        if: ${{ always() }}
+        run: |
+          # actions/cache saves this path after the job. Remove final flashable
+          # images so the public repository cache never stores a finished firmware.
+          find "$HOME/cache/openwrt-source" -type d -path '*/bin/targets' -prune -exec rm -rf -- {} + 2>/dev/null || true
+          rm -rf "$HOME/artifacts" 2>/dev/null || true
+
+      - name: Save OpenWrt build cache
+        if: ${{ always() && steps.build.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.use_cache) || (github.event_name != 'workflow_dispatch' && vars.BUILD_USE_CACHE != 'false')) }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/cache/openwrt-source
+          key: h5000m-openwrt-source-${{ runner.os }}-${{ hashFiles('configs/official-base.env', 'configs/custom-packages.env', 'configs/official-base.packages', 'configs/forbidden-base.packages', 'configs/source-build.seed', 'scripts/build-source-firmware.sh', 'patches/openwrt/**', 'patches/openwrt-feeds/**', 'patches/homeproxy/**', 'patches/easytier/**', 'custom-feeds/**', 'official-base-files/**') }}

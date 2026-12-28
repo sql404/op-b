@@ -1,0 +1,18 @@
+{
+	"luci-app-h5000m-upgrade": {
+		"description": "H5000M online firmware upgrade",
+		"read": {
+			"file": {
+				"/usr/sbin/h5000m-online-upgrade": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec", "read", "stat" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"file": [ "exec" ]
+			}
+		}
+	}
+}

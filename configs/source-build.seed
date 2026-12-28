@@ -1,0 +1,34 @@
+# OpenWrt v25.12.6 full-source target/device and build options.
+# Package selections are appended by scripts/build-source-firmware.sh from
+# configs/official-base.packages and configs/forbidden-base.packages.
+CONFIG_TARGET_mediatek=y
+CONFIG_TARGET_mediatek_filogic=y
+CONFIG_TARGET_mediatek_filogic_DEVICE_hiveton_h5000m=y
+CONFIG_USE_APK=y
+# AUTOREMOVE is inside OpenWrt's developer menu; DEVEL is required for it to
+# survive `make defconfig`. It clears package/host build dirs after install.
+CONFIG_DEVEL=y
+CONFIG_AUTOREMOVE=y
+# ccache lives inside the cached source tree; it keeps recompilation fast when
+# AUTOREMOVE clears package build directories or upstream pins change.
+CONFIG_CCACHE=y
+CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
+CONFIG_LUCI_LANG_zh_Hans=y
+CONFIG_PACKAGE_xz-utils=y
+CONFIG_PACKAGE_qmodem_INCLUDE_generic-qmi-wwan=y
+CONFIG_PACKAGE_qmodem_INCLUDE_SEAL=y
+CONFIG_PACKAGE_qmodem_USE_TOM_CUSTOMIZED_QUECTEL_CM=y
+CONFIG_PACKAGE_tom_modem_EARLY_RETURN=y
+CONFIG_PACKAGE_tom_modem_ENABLE_UBUS_DAEMON=y
+CONFIG_EASYTIER_INCLUDE_WEBCONSOLE=y
+# These seven feeds are local src-link feeds built into the image; they are
+# not hosted on downloads.openwrt.org.  Tristate value "m" keeps their
+# packages available to the build while commenting out their generated APK
+# repository URLs, so `apk update` does not probe nonexistent remote indexes.
+CONFIG_FEED_argon=m
+CONFIG_FEED_easytier=m
+CONFIG_FEED_emortal=m
+CONFIG_FEED_fancontrol=m
+CONFIG_FEED_homeproxy=m
+CONFIG_FEED_netmode=m
+CONFIG_FEED_qmodem=m

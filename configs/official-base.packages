@@ -1,0 +1,119 @@
+# Web management, Argon theme and Simplified Chinese localization
+luci
+luci-ssl
+luci-app-package-manager
+luci-theme-argon
+luci-app-argon-config
+luci-i18n-argon-config-zh-cn
+luci-i18n-base-zh-cn
+luci-i18n-firewall-zh-cn
+luci-i18n-package-manager-zh-cn
+luci-i18n-upnp-zh-cn
+
+# ttyd is intentionally not installed (also remove it if a profile pulls it in)
+-ttyd
+-luci-app-ttyd
+-luci-i18n-ttyd-zh-cn
+
+# Official UPnP stack (installed, configuration remains upstream-controlled)
+luci-app-upnp
+miniupnpd-nftables
+
+# HomeProxy (szwjp) and its runtime dependencies
+sing-box
+luci-app-homeproxy
+luci-i18n-homeproxy-zh-cn
+firewall4
+kmod-nft-tproxy
+kmod-nft-offload
+kmod-tun
+kmod-inet-diag
+ip-full
+ucode-mod-digest
+
+# EasyTier (LuCI client + core + Simplified Chinese)
+easytier
+luci-app-easytier
+luci-i18n-easytier-zh-cn
+luci-compat
+
+# QModem core and the modern luci-app-qmodem-next interface
+qmodem
+qmodem-settings
+qmodem-smsd
+sms-forwarder-next
+sms-tool_q
+modem_scan
+libqmodem-sms
+qmodem-seal
+quectel-CM-5G-M
+tom_modem
+ubus-at-daemon
+ndisc6
+luci-app-qmodem-next
+luci-i18n-qmodem-next-zh-cn
+
+# H5000M hardware management: fan control and network priority switch
+luci-app-h5000m-fancontrol
+luci-i18n-h5000m-fancontrol-zh-cn
+luci-app-h5000m-netmode
+luci-i18n-h5000m-netmode-zh-cn
+
+# Modem USB/QMI runtime drivers (H5000M 5G modem support)
+kmod-usb2
+kmod-usb3
+kmod-usb-serial
+kmod-usb-serial-option
+kmod-usb-serial-qualcomm
+kmod-usb-net
+kmod-usb-acm
+kmod-usb-wdm
+kmod-usb-net-cdc-ether
+kmod-usb-net-cdc-mbim
+kmod-usb-net-rndis
+kmod-usb-net-cdc-ncm
+kmod-usb-net-huawei-cdc-ncm
+kmod-usb-net-qmi-wwan
+
+# Timezone, CPU frequency and traffic statistics
+zoneinfo-asia
+cpufreq
+luci-app-cpufreq
+luci-i18n-cpufreq-zh-cn
+vnstat2
+luci-app-vnstat2
+luci-i18n-vnstat2-zh-cn
+
+# Network tuning: BBR congestion control + FQ pacing scheduler
+kmod-tcp-bbr
+kmod-sched
+
+# Common administration and diagnostics
+ca-bundle
+curl
+wget-ssl
+bash
+nano
+htop
+ethtool
+-ip-tiny
+tcpdump-mini
+lsof
+bind-dig
+jq
+rsync
+unzip
+tar
+openssh-sftp-server
+
+# Common USB and removable-storage support (UTF-8/GBK filenames included)
+block-mount
+kmod-usb-storage
+kmod-fs-ext4
+kmod-fs-exfat
+kmod-fs-ntfs3
+kmod-fs-vfat
+kmod-nls-utf8
+kmod-nls-cp936
+usbutils
+pciutils

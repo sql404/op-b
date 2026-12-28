@@ -1,0 +1,21 @@
+From: H5000M build maintenance
+Subject: [PATCH] python3: disable host PGO test suite
+
+The host Python build in the pinned packages feed uses --enable-optimizations,
+which runs the full CPython PGO test suite. That suite calls clock_settime and
+other privileged/time-namespace operations that fail in unprivileged or
+seccomp-restricted build environments, and adds several minutes to every fresh
+source build. The host interpreter is only a build tool; disable PGO for it
+while leaving the target Python package configuration unchanged.
+
+diff --git a/lang/python/python3/Makefile b/lang/python/python3/Makefile
+--- a/lang/python/python3/Makefile
++++ b/lang/python/python3/Makefile
+@@ -314,7 +314,6 @@ endif
+ 
+ HOST_CONFIGURE_ARGS += \
+ 	--with-readline=no \
+-	--enable-optimizations \
+ 	--disable-test-modules \
+ 	--with-ensurepip=upgrade \
+ 	--with-ssl-default-suites=openssl \

@@ -1,0 +1,35 @@
+diff --git a/easytier/Makefile b/easytier/Makefile
+index a7beb07..375a49f 100755
+--- a/easytier/Makefile
++++ b/easytier/Makefile
+@@ -1,5 +1,5 @@
+ include $(TOPDIR)/rules.mk
+--include $(dir $(lastword $(MAKEFILE_LIST)))../version.mk
++-include $(dir $(firstword $(MAKEFILE_LIST)))../version.mk
+ 
+ PKG_NAME:=easytier
+ PKG_VERSION:=$(or $(EASYTIER_VERSION),2.7.0)
+diff --git a/easytier-noweb/Makefile b/easytier-noweb/Makefile
+index 9de12d6..52c17ef 100755
+--- a/easytier-noweb/Makefile
++++ b/easytier-noweb/Makefile
+@@ -1,5 +1,5 @@
+ include $(TOPDIR)/rules.mk
+--include $(dir $(lastword $(MAKEFILE_LIST)))../version.mk
++-include $(dir $(firstword $(MAKEFILE_LIST)))../version.mk
+ 
+ PKG_NAME:=easytier-noweb
+ PKG_VERSION:=$(or $(EASYTIER_VERSION),2.7.0)
+diff --git a/luci-app-easytier/Makefile b/luci-app-easytier/Makefile
+index 8ed9b0c..8c9df8d 100755
+--- a/luci-app-easytier/Makefile
++++ b/luci-app-easytier/Makefile
+@@ -5,7 +5,7 @@
+ #
+ 
+ include $(TOPDIR)/rules.mk
+--include $(dir $(lastword $(MAKEFILE_LIST)))../version.mk
++-include $(dir $(firstword $(MAKEFILE_LIST)))../version.mk
+ 
+ PKG_VERSION:=$(or $(EASYTIER_VERSION),2.7.0)
+ PKG_RELEASE:=1
