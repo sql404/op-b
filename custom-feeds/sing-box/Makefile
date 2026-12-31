@@ -4,12 +4,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sing-box
-PKG_VERSION:=1.14.12
+PKG_VERSION:=1.14.13
 PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION)-linux-arm64-musl.tar.gz
 PKG_SOURCE_URL:=https://github.com/SagerNet/sing-box/releases/download/v$(PKG_VERSION)
-PKG_HASH:=2b082a0057182ef7aa8fce812739c5f82d9d4474365bf9a9b1747971705beec1
+PKG_HASH:=8ce379c657fb5122ca6bc1482064908913c44bebb289b3f993f2371e387300fd
 # The upstream archive extracts to sing-box-<version>-linux-arm64-musl/.
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)-linux-arm64-musl
 
